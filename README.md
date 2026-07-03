@@ -1,11 +1,11 @@
 # 🌸 UtaForth
 
-> 263-byte 16-bit Forth in pure Netwide Assembler (NASM)
+> 262-byte 16-bit Forth in pure Netwide Assembler (NASM)
 
 ## Files
 
 - [`uta.asm`](uta.asm): Forth source (NASM, `BITS 16`, `ORG 0x100`; assembles to a DOS .COM)
-- [`uta.com`](uta.com): Assembled binary (263 bytes)
+- [`uta.com`](uta.com): Assembled binary (262 bytes)
 - [`run.py`](run.py): Minimal Unicorn-based 8086 emulator that loads `uta.com` and dispatches DOS INT 20h/21h/29h
 - [`bf.fth`](bf.fth), [`hello.fth`](hello.fth): Sample Forth programs
 
@@ -20,9 +20,9 @@ python3 run.py uta.com hello.fth
 python3 run.py uta.com bf.fth
 ```
 
-The binary uses only `INT 21h/AH=3F,8`, `INT 29h`, `INT 20h`, and `push sp` (286+ semantics), and assumes only the entry-state conventions the 286-byte build already relied on (BX=0 at .COM entry, DF=0, freshly-booted RAM reading as zero for the EOF sentinel and the chain terminator), so it should run on real DOS as that build did. A 7-byte-smaller emulator-only build exists in history (commit `c8ce7a9`, 256 bytes): it traded `key`'s AH=8 for a CFA-derived AH=1 (echoes on real DOS), the `INT 20h` exit for an executed `0xCC` link byte, the exact `CX=0x2000` read for an entry-state assumption, and a flags-only chain-head overlay for a stray memory write. The `make test` target runs via the bundled Python emulator. Filenames are kept 8.3-compatible.
+The binary uses only `INT 21h/AH=3F,8`, `INT 29h`, `INT 20h`, and `push sp` (286+ semantics), and assumes only the entry-state conventions the 286-byte build already relied on (BX=0 at .COM entry, DF=0, freshly-booted RAM reading as zero for the EOF sentinel and the chain terminator), so it should run on real DOS as that build did. One nuance: the startup read's length is loaded with `mov ch, 0x20`, leaving CL at its entry value, so the accepted length is 0x2000..0x20FF bytes rather than exactly 0x2000 -- identical behavior for every input up to the documented 8KB buffer, with only the truncation point of oversized inputs varying by host (unlike the emulator-only build, no particular CL value is assumed). A 7-byte-smaller emulator-only build exists in history (commit `c8ce7a9`, 256 bytes): it traded `key`'s AH=8 for a CFA-derived AH=1 (echoes on real DOS), the `INT 20h` exit for an executed `0xCC` link byte, the exact `CX=0x2000` read for an entry-state assumption, and a flags-only chain-head overlay for a stray memory write. The `make test` target runs via the bundled Python emulator. Filenames are kept 8.3-compatible.
 
-## What's in 263 Bytes
+## What's in 262 Bytes
 
 13 primitives, the only ones the bootstrap can't define for itself:
 
@@ -121,6 +121,7 @@ Everything else (`dup`, `drop`, `over`, `swap`, `if`/`then`, `do`/`loop`, `c@`, 
 | `+` falls into `pushax`; `key`'s link re-fused           | 258 |
 | EOF stop rides `0#`'s rel8 (`0xCC`); sixth header fusion | 256 |
 | Restore real DOS: AH=8 `key`, INT 20h exit, full CX, flags-only chain head | 263 |
+| `mov ch` read (any CL); re-solved layout: `0#` heads the chain at 0x1B0, `key` takes `;`'s 0x1C3 link riding docol's rel8, `nand` falls into `pushax` | 262 |
 
 ## Licence
 
