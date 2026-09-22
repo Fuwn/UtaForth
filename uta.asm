@@ -290,11 +290,17 @@ cfa_zhash:
   sbb ax, ax
   jmp pushax
 
+; Both paths use SP for the return-stack access while AX holds the data-stack
+; pointer. The shared tail restores SP and puts the updated return pointer in BP.
 docol:
-  dec bp
-  dec bp
-  mov [bp], si
   xchg ax, si
+  xchg ax, bp
+  xchg ax, sp
+  push bp
+
+restore_stacks:
+  xchg ax, sp
+  xchg ax, bp
   jmp NEXT
 
 ; Fused link: low byte is docol's jmp NEXT rel8 above (0xD0) pointing
@@ -344,7 +350,7 @@ header_exit:
   dw header_at
   db 4, 'exit'
 cfa_exit:
-  mov si, [bp]
-  inc bp
-  inc bp
-  jmp NEXT
+  xchg ax, bp
+  xchg ax, sp
+  pop si
+  jmp restore_stacks
