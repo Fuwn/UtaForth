@@ -36,6 +36,9 @@ mu = Uc(UC_ARCH_X86, UC_MODE_16)
 mu.mem_map(0, MEMORY_SIZE)
 mu.mem_write(0x100, com_bytes)
 
+# DOS starts every PSP with `int 20h`; the binary exits by jumping to it.
+mu.mem_write(0, b"\xCD\x20")
+
 for segment_register in (UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_SS):
     mu.reg_write(segment_register, 0)
 
