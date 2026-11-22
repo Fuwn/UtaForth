@@ -55,8 +55,9 @@ start:
   ; instructions: state overlays [0x20][0xBA] (mov ch's immediate + mov
   ; dx's opcode), >in overlays mov dx's 0xC000 immediate, and latest+here
   ; are literal data that execute as live code: header_zhash, the chain
-  ; head, is pinned at 0x1A8, so the latest bytes A8 01 decode as the
-  ; flags-only `test al, 1`, and the HEAP_BASE bytes 8B EA decode as
+  ; head, is pinned at 0x1B0, so the latest bytes B0 01 decode as
+  ; `mov al, 1` (AL is dead before the read -- benign on real DOS
+  ; regardless of entry state), and the HEAP_BASE bytes 8B EA decode as
   ; `mov bp, dx` -- the return-stack init rides for free inside the
   ; struct.
   ; Initial state is 0xBA20 -- nonzero = execute mode, per contract; the
@@ -65,7 +66,7 @@ start:
   mov ch, INPUT_BUFFER_SIZE >> 8
 state_struct equ $ - 1
   mov dx, INPUT_BUFFER
-  dw header_zhash ; s_latest; executes as test al, 1 (flags only)
+  dw header_zhash ; s_latest; executes as mov al, 1 (benign)
   dw HEAP_BASE    ; s_here = 0xEA8B; executes as mov bp, dx
   int 0x21
 
@@ -76,22 +77,22 @@ state_struct equ $ - 1
 main_loop:
   call parse_word
 
-  ; Walk the dictionary chain. lodsw fetches each candidate's link (AX is
-  ; dead here; DF=0) and leaves SI on the flags byte; the link is pushed
-  ; before the length test, so both miss paths share one pop straight into
-  ; DI and loop, and a match pops it as a dead value. lodsb then fetches
-  ; flags|length and leaves SI on the name for cmpsb (clobbering SI here is
-  ; fine: parse_word self-heals it via the xchg with >in). A name match
-  ; falls through to found.
+  ; Walk the dictionary chain. The next candidate's address always sits on
+  ; top of the stack: pop si takes it, lodsw fetches its link (AX is dead
+  ; here; DF=0) and leaves SI on the flags byte, and the link is pushed
+  ; back at once, so both miss paths jump straight to the pop with nothing
+  ; to clean up. lodsb then fetches flags|length and leaves SI on the name
+  ; for cmpsb (clobbering SI here is fine: parse_word self-heals it via
+  ; the xchg with >in). A name match falls through to found.
   ;
   ; Only the zero-memory pseudo-entry past '@' has a zero link (see
   ; header_at), so a zero link means the word is unknown or the input hit
   ; EOF (see parse_word). AX is then 0 and the dispatcher's `jmp ax` jumps
   ; to address 0: the PSP's `int 20h`, a clean DOS exit with no exit code
-  ; of our own.
-  mov di, [bx+4]
+  ; of our own. That test comes before the push, so the stack is balanced.
+  push word [bx+4]
 .scan:
-  mov si, di
+  pop si
   lodsw
   test ax, ax
   jz dispatch
@@ -99,22 +100,21 @@ main_loop:
   lodsb
   xor al, cl
   test al, 0x7F
-  jne .miss
+  jne .scan
 
   push cx
   mov di, dx
   repe cmpsb
   pop cx
-.miss:
-  pop di
   jne .scan
 
 found:
-  ; SI = CFA (cmpsb advanced past the matched name). The shared xchg
-  ; (AX<->SI, so AX=CFA) and the SI reload sit above the branch; neither
-  ; touches flags, so jnz still tests the or result. Both paths leave
-  ; through NEXT with SI on main_loop_cell, which brings them back to
-  ; main_loop.
+  ; SI = CFA (cmpsb advanced past the matched name); the pop drops the
+  ; matched entry's link. The shared xchg (AX<->SI, so AX=CFA) and the SI
+  ; reload sit above the branch; neither touches flags, so jnz still tests
+  ; the or result. Both paths leave through NEXT with SI on
+  ; main_loop_cell, which brings them back to main_loop.
+  pop di
   or al, [bx]
   xchg ax, si
   mov si, main_loop_cell
@@ -145,55 +145,26 @@ store_here:
 ;    rel8 plus '@''s length byte 0x01 right after it read as the word
 ;    0x0110 = main_loop; main_loop_cell equ header_at+1 names that pair.
 ;    Both bytes are immutable at runtime.
-;  - header_zhash, the chain head (s_latest), must land at 0x1A8 so the
-;    overlaid latest field in the startup executes as a flags-only
-;    `test al, 1` (see start).
-;  - header_key rides store_here's `jmp NEXT` rel8 (0x5B): its successor
-;    header_colon must land at 0x15B.
-;  - header_store rides cfa_semi's `jmp compile_and_loop` rel8 (0xB4):
-;    its successor header_nand must land at 0x1B4.
-;  - header_zhash rides cfa_spat's `jmp NEXT` rel8 (0xF1): its successor
-;    header_rpat must land at 0x1F1.
-;  - header_emit rides cfa_exit's `jmp restore_stacks` rel8 (0x88): its
-;    successor header_at must land at 0x188.
-;  - header_rpat rides parse_word's ret (0xC3): its successor header_exit
-;    must land at 0x1C3.
-;  - cfa_exit (0x1CA) shares cfa_semi's 0x1xx page for the mov al trick.
+;  - header_zhash, the chain head (s_latest), must land at 0x1B0 so the
+;    overlaid latest field in the startup executes as `mov al, 1` (see
+;    start).
+;  - header_colon rides store_here's `jmp NEXT` rel8 (0x5A): its
+;    successor header_key must land at 0x15A.
+;  - header_rpat rides cfa_zhash's `jmp pushax` rel8 (0xDB): its
+;    successor header_exit must land at 0x1DB.
+;  - header_spat rides cfa_nand's `jmp pushax` rel8 (0xC4): its successor
+;    header_nand must land at 0x1C4.
+;  - header_emit rides cfa_exit's `jmp restore_stacks` rel8 (0xBB): its
+;    successor header_rpat must land at 0x1BB.
+;  - header_sat rides cfa_emit's `jmp NEXT` rel8 (0xA6): its successor
+;    header_semi must land at 0x1A6.
+;  - cfa_exit (0x1E2) shares cfa_semi's 0x1xx page for the mov al trick.
 ;  - dispatch must stay in rel8 range of the scan's jz.
 
-; Fused link: low byte is store_here's jmp NEXT rel8 above (0x5B)
-; pointing at ':', high byte is the emitted 0x01.
-header_key equ $ - 1
+; Fused link: low byte is store_here's jmp NEXT rel8 above (0x5A)
+; pointing at key, high byte is the emitted 0x01.
+header_colon equ $ - 1
   db 0x01
-  db 3, 'key'
-cfa_key:
-  mov ah, 8
-  int 0x21
-  cbw
-  jmp pushax
-
-header_sat:
-  dw header_semi
-  db 2, 's@'
-cfa_sat:
-  push bx
-  jmp NEXT
-
-; Both paths use SP for the return-stack access while AX holds the data-stack
-; pointer. The shared tail restores SP and puts the updated return pointer in BP.
-docol:
-  xchg ax, si
-  xchg ax, bp
-  xchg ax, sp
-  push bp
-
-restore_stacks:
-  xchg ax, sp
-  xchg ax, bp
-  jmp NEXT
-
-header_colon:
-  dw header_sat
   db 1, ':'
 cfa_colon:
   call parse_word
@@ -213,19 +184,40 @@ cfa_colon:
                ; also scrubs the startup-dirty high byte of state)
   jmp store_here
 
-header_semi:
+header_key:
   dw header_store
-  db F_IMMEDIATE|1, ';'
-cfa_semi:
-  mov al, cfa_exit ; low byte only (B0 CA); AH is already cfa_semi's
-                   ; 0x01 page from the dispatch `jmp ax`
-  inc byte [bx] ; the ; word is only legal in compile mode (state=0 -> 1)
-  jmp compile_and_loop
+  db 3, 'key'
+cfa_key:
+  mov ah, 8
+  int 0x21
+  cbw
+  jmp pushax
 
-; Fused link: low byte is cfa_semi's jmp compile_and_loop rel8 above
-; (0xB4) pointing at nand, high byte is the emitted 0x01.
-header_store equ $ - 1
-  db 0x01
+; Returns: DX = name address, CX = length. There is no EOF test: dec ax
+; maps the 0 sentinel to 0xFF, so only 1..' ' count as blanks and the
+; sentinel parses as a one-character word. No entry is named that, so
+; the dictionary scan runs off the chain and exits.
+parse_word:
+  xchg si, [bx+2]
+  xor cx, cx
+.skip:
+  mov dx, si
+  lodsb
+  dec ax
+  cmp al, ' '
+  jb .skip
+.scan:
+  inc cx
+  lodsb
+  cmp al, ' '
+  ja .scan
+  dec si
+.done:
+  xchg si, [bx+2]
+  ret
+
+header_store:
+  dw header_plus
   db 1, '!'
 cfa_store:
   pop di
@@ -277,18 +269,31 @@ dispatch:
   js docol
   jmp ax
 
-header_spat:
-  dw header_emit
-  db 3, 'sp@'
-cfa_spat:
-  push sp ; 286+ pushes old SP
+; Both paths use SP for the return-stack access while AX holds the data-stack
+; pointer. The shared tail restores SP and puts the updated return pointer in BP.
+docol:
+  xchg ax, si
+  xchg ax, bp
+  xchg ax, sp
+  push bp
+
+restore_stacks:
+  xchg ax, sp
+  xchg ax, bp
   jmp NEXT
 
-; The chain head, pinned at 0x1A8 (see start). Fused link: low byte is
-; cfa_spat's jmp NEXT rel8 above (0xF1) pointing at rp@, high byte is
-; the emitted 0x01.
-header_zhash equ $ - 1
-  db 0x01
+header_semi:
+  dw header_at
+  db F_IMMEDIATE|1, ';'
+cfa_semi:
+  mov al, cfa_exit ; low byte only (B0 E2); AH is already cfa_semi's
+                   ; 0x01 page from the dispatch `jmp ax`
+  inc byte [bx] ; the ; word is only legal in compile mode (state=0 -> 1)
+  jmp compile_and_loop
+
+; The chain head, pinned at 0x1B0 (see start).
+header_zhash:
+  dw header_colon
   db 2, '0#'
 cfa_zhash:
   pop ax
@@ -296,8 +301,17 @@ cfa_zhash:
   sbb ax, ax
   jmp pushax
 
+; Fused link: low byte is cfa_zhash's jmp pushax rel8 above (0xDB)
+; pointing at exit, high byte is the emitted 0x01.
+header_rpat equ $ - 1
+  db 0x01
+  db 3, 'rp@'
+cfa_rpat:
+  push bp
+  jmp NEXT
+
 header_nand:
-  dw header_plus
+  dw header_emit
   db 4, 'nand'
 cfa_nand:
   pop ax
@@ -306,8 +320,17 @@ cfa_nand:
   not ax
   jmp pushax
 
+; Fused link: low byte is cfa_nand's jmp pushax rel8 above (0xC4)
+; pointing back at nand, high byte is the emitted 0x01.
+header_spat equ $ - 1
+  db 0x01
+  db 3, 'sp@'
+cfa_spat:
+  push sp ; 286+ pushes old SP
+  jmp NEXT
+
 header_exit:
-  dw header_key
+  dw header_sat
   db 4, 'exit'
 cfa_exit:
   xchg ax, bp
@@ -316,7 +339,7 @@ cfa_exit:
   jmp restore_stacks
 
 ; Fused link: low byte is cfa_exit's jmp restore_stacks rel8 above
-; (0x88) pointing at '@', high byte is the emitted 0x01.
+; (0xBB) pointing at rp@, high byte is the emitted 0x01.
 header_emit equ $ - 1
   db 0x01
   db 4, 'emit'
@@ -325,38 +348,13 @@ cfa_emit:
   int 0x29 ; DOS fast console output (AL -> stdout)
   jmp NEXT
 
-; Returns: DX = name address, CX = length. There is no EOF test: dec ax
-; maps the 0 sentinel to 0xFF, so only 1..' ' count as blanks and the
-; sentinel parses as a one-character word. No entry is named that, so
-; the dictionary scan runs off the chain and exits.
-parse_word:
-  xchg si, [bx+2]
-  xor cx, cx
-.skip:
-  mov dx, si
-  lodsb
-  dec ax
-  cmp al, ' '
-  jb .skip
-.scan:
-  inc cx
-  lodsb
-  cmp al, ' '
-  ja .scan
-  dec si
-.done:
-  xchg si, [bx+2]
-
-; header_rpat starts ON parse_word's ret: the 0xC3 ret byte doubles as
-; the low byte of rp@'s link field, so with the emitted 0x01 the link
-; reads C3 01 = 0x01C3 = header_exit. The ret still executes normally;
-; the scan only ever reads it as data.
-header_rpat:
-  ret
-  db 0x01 ; link high byte; with the ret it spells dw header_exit
-  db 3, 'rp@'
-cfa_rpat:
-  push bp
+; Fused link: low byte is cfa_emit's jmp NEXT rel8 above (0xA6)
+; pointing at ';', high byte is the emitted 0x01.
+header_sat equ $ - 1
+  db 0x01
+  db 2, 's@'
+cfa_sat:
+  push bx
   jmp NEXT
 
 ; The pins above, checked at assembly time.
@@ -368,10 +366,10 @@ cfa_rpat:
 
 pin main_loop - start, 0x10
 pin NEXT - (header_at + 2), main_loop - start
-pin header_zhash - start, 0xA8
-pin header_colon - start, (NEXT - header_key - 1) & 0xFF
-pin header_nand - start, (compile_and_loop - header_store - 1) & 0xFF
-pin header_rpat - start, (NEXT - header_zhash - 1) & 0xFF
-pin header_at - start, (restore_stacks - header_emit - 1) & 0xFF
-pin header_exit - start, 0xC3
+pin header_zhash - start, 0xB0
+pin header_key - start, (NEXT - header_colon - 1) & 0xFF
+pin header_exit - start, (pushax - header_rpat - 1) & 0xFF
+pin header_nand - start, (pushax - header_spat - 1) & 0xFF
+pin header_rpat - start, (restore_stacks - header_emit - 1) & 0xFF
+pin header_semi - start, (NEXT - header_sat - 1) & 0xFF
 pin (cfa_exit - start) >> 8, (cfa_semi - start) >> 8
