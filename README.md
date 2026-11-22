@@ -1,11 +1,11 @@
 # 🌸 UtaForth
 
-> 249-byte 16-bit Forth in pure Netwide Assembler (NASM)
+> 248-byte 16-bit Forth in pure Netwide Assembler (NASM)
 
 ## Files
 
 - [`uta.asm`](uta.asm): Forth source (NASM, `BITS 16`, `ORG 0x100`; assembles to a DOS .COM)
-- [`uta.com`](uta.com): Assembled binary (249 bytes)
+- [`uta.com`](uta.com): Assembled binary (248 bytes)
 - [`run.py`](run.py): Minimal Unicorn-based 8086 emulator that loads `uta.com`, plants the PSP's `INT 20h` at address 0, and dispatches DOS INT 20h/21h/29h
 - [`bf.fth`](bf.fth), [`hello.fth`](hello.fth): Sample Forth programs
 
@@ -22,7 +22,7 @@ python3 run.py uta.com bf.fth
 
 The binary uses only `INT 21h/AH=3F,8`, `INT 29h`, the PSP's own `INT 20h` (reached by jumping to address 0), and `push sp` (286+ semantics), and assumes only the entry-state conventions the 286-byte build already relied on (BX=0 at .COM entry, DF=0, freshly-booted RAM reading as zero for the EOF sentinel and the chain terminator), so it should run on real DOS as that build did. One nuance: the startup read's length is loaded with `mov ch, 0x20`, leaving CL at its entry value, so the accepted length is 0x2000..0x20FF bytes rather than exactly 0x2000 -- identical behavior for every input up to the documented 8KB buffer, with only the truncation point of oversized inputs varying by host (unlike the emulator-only build, no particular CL value is assumed). Another: an unknown word ends the program rather than being skipped, because EOF is handled as an unknown word. A third: the exit relies on the PSP's first two bytes still being `INT 20h`, so a program must not store to address 0. A 7-byte-smaller emulator-only build exists in history (commit `c8ce7a9`, 256 bytes): it traded `key`'s AH=8 for a CFA-derived AH=1 (echoes on real DOS), the `INT 20h` exit for an executed `0xCC` link byte, the exact `CX=0x2000` read for an entry-state assumption, and a flags-only chain-head overlay for a stray memory write. The `make test` target runs via the bundled Python emulator. Filenames are kept 8.3-compatible.
 
-## What's in 249 Bytes
+## What's in 248 Bytes
 
 13 primitives, the only ones the bootstrap can't define for itself:
 
@@ -50,12 +50,12 @@ Everything else (`dup`, `drop`, `over`, `swap`, `if`/`then`, `do`/`loop`, `c@`, 
 - **Cells are 2 bytes** because the bootstrap hard-codes that (`: cells lit [ 2 , ] ;`, `here @ 2 + here !`).
 - **SI = Forth IP, BP = return stack, SP = data stack, AX/BX/CX/DX/DI = scratch.** BX is permanently loaded with `state_struct` after startup, so state variables are accessed as `[bx]`, `[bx+2]`, `[bx+4]`, `[bx+6]`, every 2-3 bytes instead of 4-byte `[disp16]`.
 - **Shared stack restoration.** `docol` and `exit` temporarily put the return-stack pointer in SP and keep the data-stack pointer in AX, using native `push`/`pop` for the return address. Both finish through the same `xchg ax, sp` / `xchg ax, bp` tail, which sits at the end of `docol`; `exit` jumps into it.
-- **The state struct is overlaid on the run-once startup code.** `state`'s initial bytes are `mov cx`'s immediate high byte plus `mov dx`'s opcode (nonzero = execute mode; the first `:` word-writes state and scrubs the dirty high byte), `>in`'s initial `0xC000` *is* `mov dx`'s immediate, and the `latest`/`here` initial values are data bytes that execute harmlessly on the way into the read call — `latest` (the chain head at `0x1B0`) decodes as `mov al, 1` (AL is dead there), and `here`'s value `0xEA8B` decodes as `mov bp, dx`, initialising the return stack for free.
+- **The state struct is overlaid on the run-once startup code.** `state`'s initial bytes are `mov cx`'s immediate high byte plus `mov dx`'s opcode (nonzero = execute mode; the first `:` word-writes state and scrubs the dirty high byte), `>in`'s initial `0xC000` *is* `mov dx`'s immediate, and the `latest`/`here` initial values are data bytes that execute harmlessly on the way into the read call — `latest` (the chain head at `0x1A8`) decodes as `test al, 1` (flags only, and nothing reads them there), and `here`'s value `0xEA8B` decodes as `mov bp, dx`, initialising the return stack for free.
 - **Outer interpreter <-> inner interpreter** transition: `xchg ax, si` puts the CFA in AX, SI is parked on `main_loop_cell`, and the dispatcher runs the word; its terminating `jmp NEXT` lodsw's that cell and lands back on `main_loop`. The compile path leaves through `NEXT` the same way, which lets `:` end by jumping into its `here` store instead of carrying its own. The cell itself costs nothing: it is `!`'s trailing `jmp NEXT` rel8 byte followed by `@`'s length byte, which happen to spell `main_loop`'s address.
 - **Input** is slurped once at startup (DOS INT 21h AH=3F). The buffer (zero-initialised) doubles as its own EOF sentinel, with no EOF test in the parser: a 0 byte parses as a one-character word that no entry matches, and running off the dictionary chain exits. Unknown words take the same exit. The exit has no code of its own: the scan stops on the terminator's zero link with AX = 0, and the dispatcher's `jmp ax` jumps to address 0, the PSP's `INT 20h`.
 - **Dictionary entry layout:** `link(2) | flags|length(1) | name | CFA...`. The CFA is direct code for both primitives and colons (a colon's CFA is its heap body). `latest @ 2 +` is the flags byte (bit 7 = immediate), exactly as the bootstrap expects.
-- **Fused headers.** Physical block order is independent of dictionary-chain order (the `dw` links set the chain), and five headers exploit that: their link's low byte *is* the preceding block's last code byte (`:`, `rp@`, `sp@`, `emit`, and `s@` each ride a `jmp` rel8 displacement), with only the `0x01` high byte actually emitted. Each fusion pins the chain successor to a fixed `0x01xx` address, so the blocks are arranged by a constraint solve; the source lists every pin and asserts them at assembly time. The chain terminator is fused too: `@`'s link field overlaps `!`'s trailing `jmp NEXT` (`EB 10`), a "link" pointing at never-written zero memory that reads as length 0 and link 0.
-- **`pushax` tail and fall-through chain.** `0#`, `+`, `nand`, and `key` all end by pushing AX; they share one `pushax:` block that falls through into NEXT, `+`'s code falls straight into `pushax`, and `!` falls into `@`'s fused `jmp NEXT`.
+- **Fused headers.** Physical block order is independent of dictionary-chain order (the `dw` links set the chain), and six headers exploit that: their link's low byte *is* the preceding block's last code byte (`emit`, `sp@`, `exit`, `s@`, and `nand` each ride a `jmp` rel8 displacement, and `+` rides `parse_word`'s `ret` opcode), with only the `0x01` high byte actually emitted. Each fusion pins the chain successor to a fixed `0x01xx` address, so the blocks are arranged by a constraint solve; the source lists every pin and asserts them at assembly time. Three closing jumps (`key`'s, `s@`'s, and `!`'s) deliberately target another word's identical closing jump instead of `pushax`/`NEXT` itself: the jump costs the same two bytes, but its displacement takes a different value, which is what makes the sixth fusion fit, at the price of one extra jump when those words run. The chain terminator is fused too: `@`'s link field overlaps `!`'s trailing `jmp NEXT` (`EB 10`), a "link" pointing at never-written zero memory that reads as length 0 and link 0.
+- **`pushax` tail and fall-through chain.** `0#`, `+`, `nand`, and `key` all end by pushing AX; they share one `pushax:` block that falls through into NEXT, `0#`'s code falls straight into `pushax`, and `!` falls into `@`'s fused jump.
 
 ## Notes on the Test Files
 
@@ -127,6 +127,7 @@ Everything else (`dup`, `drop`, `over`, `swap`, `if`/`then`, `do`/`loop`, `c@`, 
 | `sahf` sign test in the dispatcher; EOF folded into the unknown-word exit; re-solved layout with `emit` heading the chain at 0x1B1 | 256 |
 | Compile path leaves through `NEXT` so `:` shares its `here` store; exit by `jmp ax` to the PSP's `INT 20h`; re-solved layout with a fifth header fusion | 250 |
 | Dictionary scan carries the next link on the stack (`pop si` replaces `mov si, di`); re-solved layout | 249 |
+| Closing jumps may target another word's identical closing jump, freeing their rel8 values; re-solved layout with a sixth header fusion (`+` rides `parse_word`'s `ret`), `!` heads the chain at 0x1A8 | 248 |
 
 ## Licence
 
