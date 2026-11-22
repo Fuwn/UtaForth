@@ -54,7 +54,7 @@ start:
   ; The state struct's eight bytes are carved out of the run-once startup
   ; instructions: state overlays [0x20][0xBA] (mov ch's immediate + mov
   ; dx's opcode), >in overlays mov dx's 0xC000 immediate, and latest+here
-  ; are literal data that execute as live code: header_store, the chain
+  ; are literal data that execute as live code: header_nand, the chain
   ; head, is pinned at 0x1A8, so the latest bytes A8 01 decode as
   ; `test al, 1` (it only touches flags, which nothing reads before the
   ; read call -- benign on real DOS regardless of entry state), and the
@@ -66,7 +66,7 @@ start:
   mov ch, INPUT_BUFFER_SIZE >> 8
 state_struct equ $ - 1
   mov dx, INPUT_BUFFER
-  dw header_store ; s_latest; executes as test al, 1 (benign)
+  dw header_nand  ; s_latest; executes as test al, 1 (benign)
   dw HEAP_BASE    ; s_here = 0xEA8B; executes as mov bp, dx
   int 0x21
 
@@ -141,12 +141,12 @@ store_here:
 ; so only the 0x01 high byte is emitted and its chain successor must sit
 ; at 0x100 + that byte.
 ;
-; A closing `jmp NEXT` or `jmp pushax` may deliberately target another
-; word's identical closing jump instead of the label itself (the
-; *_closing_jump labels). The jump costs the same two bytes, but its
-; rel8, which doubles as the next header's link low byte, takes a
-; different value, which is what lets every fusion below find a
-; successor. The redirected words pay one extra jump at runtime.
+; A closing `jmp NEXT` may deliberately target another word's identical
+; closing jump instead of the label itself (the *_closing_jump labels).
+; The jump costs the same two bytes, but its rel8, which doubles as the
+; next header's link low byte, takes a different value, which is what
+; lets every fusion below find a successor. The redirected words pay one
+; extra jump at runtime.
 ;
 ; Pinned placements (asserted by the pin lines at the end of the file):
 ;  - header_at's fused jump must assemble with rel8 0x10 so that rel8
@@ -154,23 +154,111 @@ store_here:
 ;    0x0110 = main_loop; main_loop_cell equ header_at+1 names that pair.
 ;    Both bytes are immutable at runtime. The jump reaches NEXT through
 ;    emit's closing jump, which sits exactly 0x10 bytes ahead.
-;  - header_store, the chain head (s_latest), must land at 0x1A8 so the
+;  - header_nand, the chain head (s_latest), must land at 0x1A8 so the
 ;    overlaid latest field in the startup executes as `test al, 1` (see
 ;    start).
-;  - header_plus rides parse_word's `ret` (0xC3): its successor
-;    header_key must land at 0x1C3.
-;  - header_emit rides cfa_at's `jmp NEXT` rel8 (0xCF): its successor
-;    header_spat must land at 0x1CF.
-;  - header_spat rides cfa_key's jump to plus_closing_jump (0x8D): its
-;    successor header_rpat must land at 0x18D.
-;  - header_exit rides cfa_spat's `jmp NEXT` rel8 (0xAF): its successor
-;    header_at must land at 0x1AF.
-;  - header_sat rides cfa_exit's `jmp restore_stacks` rel8 (0xB7): its
-;    successor header_emit must land at 0x1B7.
-;  - header_nand rides cfa_sat's jump to emit_closing_jump (0xD7): its
-;    successor header_exit must land at 0x1D7.
-;  - cfa_exit (0x1DE) shares cfa_semi's 0x1xx page for the mov al trick.
+;  - header_rpat rides cfa_key's `jmp pushax` rel8 (0x3E): its successor
+;    header_key must land at 0x13E.
+;  - header_colon rides cfa_rpat's jump to docol_closing_jump (0x75):
+;    its successor header_semi must land at 0x175.
+;  - header_sat rides cfa_colon's `jmp store_here` rel8 (0xCA): its
+;    successor header_spat must land at 0x1CA.
+;  - header_semi rides cfa_sat's jump to emit_closing_jump (0x7F): its
+;    successor header_zhash must land at 0x17F.
+;  - header_plus rides cfa_spat's `jmp NEXT` rel8 (0xB7): its successor
+;    header_exit must land at 0x1B7.
+;  - header_emit rides cfa_at's jump to docol_closing_jump (0xDC): its
+;    successor header_store must land at 0x1DC.
+;  - cfa_exit (0x1BE) shares cfa_semi's 0x1xx page for the mov al trick.
 ;  - dispatch must stay in rel8 range of the scan's jz.
+
+header_key:
+  dw header_colon
+  db 3, 'key'
+cfa_key:
+  mov ah, 8
+  int 0x21
+  cbw
+  jmp pushax
+
+; Fused link: low byte is cfa_key's jmp pushax rel8 above (0x3E)
+; pointing back at key, high byte is the emitted 0x01.
+header_rpat equ $ - 1
+  db 0x01
+  db 3, 'rp@'
+cfa_rpat:
+  push bp
+  jmp docol_closing_jump
+
+; Fused link: low byte is cfa_rpat's jump rel8 above (0x75) pointing at
+; ';', high byte is the emitted 0x01.
+header_colon equ $ - 1
+  db 0x01
+  db 1, ':'
+cfa_colon:
+  call parse_word
+  mov di, [bx+6]
+  mov ax, di
+  xchg ax, [bx+4]
+  stosw
+  mov al, cl
+  stosb
+
+  push si
+  mov si, dx
+  rep movsb
+  pop si
+
+  mov [bx], cx ; CX is 0 after rep movsb -> compile mode (word write
+               ; also scrubs the startup-dirty high byte of state)
+  jmp store_here
+
+; Fused link: low byte is cfa_colon's jmp store_here rel8 above (0xCA)
+; pointing at sp@, high byte is the emitted 0x01.
+header_sat equ $ - 1
+  db 0x01
+  db 2, 's@'
+cfa_sat:
+  push bx
+  jmp emit_closing_jump
+
+; Fused link: low byte is cfa_sat's jump rel8 above (0x7F) pointing at
+; 0#, high byte is the emitted 0x01.
+header_semi equ $ - 1
+  db 0x01
+  db F_IMMEDIATE|1, ';'
+cfa_semi:
+  mov al, cfa_exit ; low byte only (B0 BE); AH is already cfa_semi's
+                   ; 0x01 page from the dispatch `jmp ax`
+  inc byte [bx] ; the ; word is only legal in compile mode (state=0 -> 1)
+  jmp compile_and_loop
+
+; 0# ends the gap before pushax: its code falls straight into pushax,
+; which pushes the result -- the trailing `jmp pushax` is saved.
+header_zhash:
+  dw header_sat
+  db 2, '0#'
+cfa_zhash:
+  pop ax
+  neg ax
+  sbb ax, ax
+
+; cfa_zhash and NEXT are a fall-through chain: cfa_zhash drops into
+; pushax, pushax drops into NEXT.
+;
+; Threading: a compiled cell is either a primitive's code address (below
+; 0x8000, sign clear) or a colon body in the heap (HEAP_BASE and up, sign
+; set), so the dispatcher's sign test replaces both docol and the per-word
+; `call docol` prologue. sahf copies AH's top bit into SF, which is the
+; cell's sign, one byte cheaper than `or ax, ax`.
+pushax:
+  push ax
+NEXT:
+  lodsw
+dispatch:
+  sahf
+  js docol
+  jmp ax
 
 ; Returns: DX = name address, CX = length. There is no EOF test: dec ax
 ; maps the 0 sentinel to 0xFF, so only 1..' ' count as blanks and the
@@ -195,8 +283,55 @@ parse_word:
   xchg si, [bx+2]
   ret
 
-; Fused link: low byte is parse_word's `ret` opcode above (0xC3)
-; pointing at key, high byte is the emitted 0x01.
+; The chain head, pinned at 0x1A8 (see start).
+header_nand:
+  dw header_rpat
+  db 4, 'nand'
+cfa_nand:
+  pop ax
+  pop di
+  and ax, di
+  not ax
+  jmp pushax
+
+; exit and docol share one body. Both use SP for the return-stack access
+; while AX holds the data-stack pointer, both leave the next IP in BP,
+; and the shared tail restores SP, puts the updated return pointer in
+; BP, and moves the next IP into SI. They differ in one instruction:
+; exit pops the next IP off the return stack, docol pushes the old one
+; (its next IP is the cell in AX, which the first xchg parks in BP).
+;
+; exit steps over docol's three-byte head without a jump: the 0x84 byte
+; is the opcode of `test [di+0x5694], dl`, whose ModRM and displacement
+; are those three bytes (95 94 56). The test reads one byte and only
+; changes flags, so it cannot fault and nothing sees it.
+header_exit:
+  dw header_emit
+  db 4, 'exit'
+cfa_exit:
+  xchg ax, bp
+  xchg ax, sp
+  pop bp
+  db 0x84
+docol:
+  xchg ax, bp
+  xchg ax, sp
+  push si
+  xchg ax, sp
+  xchg ax, bp
+  xchg ax, si
+docol_closing_jump:
+  jmp NEXT
+
+header_spat:
+  dw header_plus
+  db 3, 'sp@'
+cfa_spat:
+  push sp ; 286+ pushes old SP
+  jmp NEXT
+
+; Fused link: low byte is cfa_spat's jmp NEXT rel8 above (0xB7)
+; pointing at exit, high byte is the emitted 0x01.
 header_plus equ $ - 1
   db 0x01
   db 1, '+'
@@ -204,89 +339,10 @@ cfa_plus:
   pop ax
   pop di
   add ax, di
-plus_closing_jump:
   jmp pushax
 
-header_colon:
-  dw header_zhash
-  db 1, ':'
-cfa_colon:
-  call parse_word
-  mov di, [bx+6]
-  mov ax, di
-  xchg ax, [bx+4]
-  stosw
-  mov al, cl
-  stosb
-
-  push si
-  mov si, dx
-  rep movsb
-  pop si
-
-  mov [bx], cx ; CX is 0 after rep movsb -> compile mode (word write
-               ; also scrubs the startup-dirty high byte of state)
-  jmp store_here
-
-; 0# ends the gap before pushax: its code falls straight into pushax,
-; which pushes the result -- the trailing `jmp pushax` is saved.
-header_zhash:
-  dw header_semi
-  db 2, '0#'
-cfa_zhash:
-  pop ax
-  neg ax
-  sbb ax, ax
-
-; cfa_zhash and NEXT are a fall-through chain: cfa_zhash drops into
-; pushax, pushax drops into NEXT.
-;
-; Threading: a compiled cell is either a primitive's code address (below
-; 0x8000, sign clear) or a colon body in the heap (HEAP_BASE and up, sign
-; set), so the dispatcher's sign test replaces both docol and the per-word
-; `call docol` prologue. sahf copies AH's top bit into SF, which is the
-; cell's sign, one byte cheaper than `or ax, ax`.
-pushax:
-  push ax
-NEXT:
-  lodsw
-dispatch:
-  sahf
-  js docol
-  jmp ax
-
-header_rpat:
-  dw header_nand
-  db 3, 'rp@'
-cfa_rpat:
-  push bp
-  jmp NEXT
-
-; Both paths use SP for the return-stack access while AX holds the data-stack
-; pointer. The shared tail restores SP and puts the updated return pointer in BP.
-docol:
-  xchg ax, si
-  xchg ax, bp
-  xchg ax, sp
-  push bp
-
-restore_stacks:
-  xchg ax, sp
-  xchg ax, bp
-  jmp NEXT
-
-header_semi:
-  dw header_sat
-  db F_IMMEDIATE|1, ';'
-cfa_semi:
-  mov al, cfa_exit ; low byte only (B0 DE); AH is already cfa_semi's
-                   ; 0x01 page from the dispatch `jmp ax`
-  inc byte [bx] ; the ; word is only legal in compile mode (state=0 -> 1)
-  jmp compile_and_loop
-
-; The chain head, pinned at 0x1A8 (see start).
 header_store:
-  dw header_plus
+  dw header_at
   db 1, '!'
 cfa_store:
   pop di
@@ -304,15 +360,15 @@ header_at:
 cfa_at:
   pop di
   push word [di]
-  jmp NEXT
+  jmp docol_closing_jump
 
 ; store's jmp rel8 (0x10) and '@''s length byte (0x01) read as the word
 ; 0x0110 = main_loop, so NEXT returns the interpreter to the main loop
 ; without a dedicated `dw main_loop` cell.
 main_loop_cell equ header_at + 1
 
-; Fused link: low byte is cfa_at's jmp NEXT rel8 above (0xCF) pointing
-; at sp@, high byte is the emitted 0x01.
+; Fused link: low byte is cfa_at's jump rel8 above (0xDC) pointing at
+; '!', high byte is the emitted 0x01.
 header_emit equ $ - 1
   db 0x01
   db 4, 'emit'
@@ -321,56 +377,6 @@ cfa_emit:
   int 0x29 ; DOS fast console output (AL -> stdout)
 emit_closing_jump:
   jmp NEXT
-
-header_key:
-  dw header_colon
-  db 3, 'key'
-cfa_key:
-  mov ah, 8
-  int 0x21
-  cbw
-  jmp plus_closing_jump
-
-; Fused link: low byte is cfa_key's jump rel8 above (0x8D) pointing at
-; rp@, high byte is the emitted 0x01.
-header_spat equ $ - 1
-  db 0x01
-  db 3, 'sp@'
-cfa_spat:
-  push sp ; 286+ pushes old SP
-  jmp NEXT
-
-; Fused link: low byte is cfa_spat's jmp NEXT rel8 above (0xAF)
-; pointing at '@', high byte is the emitted 0x01.
-header_exit equ $ - 1
-  db 0x01
-  db 4, 'exit'
-cfa_exit:
-  xchg ax, bp
-  xchg ax, sp
-  pop si
-  jmp restore_stacks
-
-; Fused link: low byte is cfa_exit's jmp restore_stacks rel8 above
-; (0xB7) pointing at emit, high byte is the emitted 0x01.
-header_sat equ $ - 1
-  db 0x01
-  db 2, 's@'
-cfa_sat:
-  push bx
-  jmp emit_closing_jump
-
-; Fused link: low byte is cfa_sat's jump rel8 above (0xD7) pointing at
-; exit, high byte is the emitted 0x01.
-header_nand equ $ - 1
-  db 0x01
-  db 4, 'nand'
-cfa_nand:
-  pop ax
-  pop di
-  and ax, di
-  not ax
-  jmp pushax
 
 ; The pins above, checked at assembly time.
 %macro pin 2
@@ -381,11 +387,11 @@ cfa_nand:
 
 pin main_loop - start, 0x10
 pin emit_closing_jump - (header_at + 2), main_loop - start
-pin header_store - start, 0xA8
-pin header_key - start, 0xC3
-pin header_spat - start, (NEXT - header_emit - 1) & 0xFF
-pin header_rpat - start, (plus_closing_jump - header_spat - 1) & 0xFF
-pin header_at - start, (NEXT - header_exit - 1) & 0xFF
-pin header_emit - start, (restore_stacks - header_sat - 1) & 0xFF
-pin header_exit - start, (emit_closing_jump - header_nand - 1) & 0xFF
+pin header_nand - start, 0xA8
+pin header_key - start, (pushax - header_rpat - 1) & 0xFF
+pin header_semi - start, (docol_closing_jump - header_colon - 1) & 0xFF
+pin header_spat - start, (store_here - header_sat - 1) & 0xFF
+pin header_zhash - start, (emit_closing_jump - header_semi - 1) & 0xFF
+pin header_exit - start, (NEXT - header_plus - 1) & 0xFF
+pin header_store - start, (docol_closing_jump - header_emit - 1) & 0xFF
 pin (cfa_exit - start) >> 8, (cfa_semi - start) >> 8
