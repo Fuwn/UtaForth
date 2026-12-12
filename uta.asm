@@ -6,11 +6,14 @@ INPUT_BUFFER            equ 0xC000
 INPUT_BUFFER_SIZE       equ 0x2000
 DOS_FAST_CONSOLE_OUTPUT equ 0x29
 IMAGE_ADDRESS_HIGH_BYTE equ 0x01
-RET_OPCODE              equ 0xC3
 JMP_AX_MODRM            equ 0xE0
 TEST_RM8_R8_OPCODE      equ 0x84
 TEST_AX_IMM16_OPCODE    equ 0xA9
-MOV_R16_RM16_OPCODE     equ 0x8B
+XOR_AL_IMM8_OPCODE      equ 0x34
+JZ_OPCODE               equ 0x74
+CLC_OPCODE              equ 0xF8
+STC_OPCODE              equ 0xF9
+XCHG_RM16_R16_OPCODE    equ 0x87
 MODRM_DISP16_SIZE       equ 3
 MOV_BP_DX_MACHINE_CODE  equ 0xEA8B
 HEAP_BASE               equ MOV_BP_DX_MACHINE_CODE
@@ -33,14 +36,14 @@ start:
 state_struct equ $ - 1
   mov dx, INPUT_BUFFER
 start.latest:
-  dw header_exit
+  dw header_semi
 start.here:
   dw HEAP_BASE
   int 0x21
 
 main_loop:
   mov bx, state_struct
-  call parse_word
+  call parse_outer_via_stc
 
   push word [bx + state.latest]
 .scan:
@@ -68,9 +71,9 @@ found:
   mov si, main_loop_cell
   jnz dispatch
 
-compile_through_semi:
-header_semi equ compile_through_semi
-  dw header_plus
+compile_through_semi_header:
+header_semi equ compile_through_semi_header
+  dw header_rpat
   db F_IMMEDIATE|1, ';'
 cfa_semi:
   mov [bx + state.executing], ah
@@ -78,35 +81,28 @@ cfa_semi:
 
 compile_and_next:
 exit_cfa_low_byte equ compile_and_next
-  mov di, [bx + state.here]
+  xchg di, [bx + state.here]
   stosw
-store_here:
-  mov [bx + state.here], di
-  jmp NEXT
+  jmp store_here
 
-parse_word:
-  xchg si, [bx + state.input_pointer]
-  xor cx, cx
-.skip:
-  mov dx, si
-  lodsb
-  dec ax
-  cmp al, ' '
-  jb .skip
-.scan:
-  inc cx
-  lodsb
-  cmp al, ' '
-  ja .scan
-  dec si
-.done:
-  xchg si, [bx + state.input_pointer]
-  ret
+header_sat:
+  dw header_plus
+  db 2, 's@'
+cfa_sat:
+  push bx
+
+next_through_spat_header:
+header_spat equ next_through_spat_header
+  dw header_emit
+  db 3, 'sp@'
+cfa_spat:
+  push sp ; The 286 and later CPUs push the old SP.
+  jmp at_closing_jump
 
 fused_header header_colon
   db 1, ':'
 cfa_colon:
-  call parse_word
+  call parse_with_carry_set
   mov di, [bx + state.here]
   mov ax, di
   xchg ax, [bx + state.latest]
@@ -120,20 +116,35 @@ cfa_colon:
   xchg ax, si
 
   mov [bx + state.executing], cx
-  jmp store_here
 
-header_key:
-  dw header_spat
-  db 3, 'key'
-cfa_key:
-  mov ah, 8
-  int 0x21
-  cbw
+store_here:
+  mov [bx + state.here], di
 
-pushax:
-  push ax
-pushax_closing_jump:
-  jmp header_at
+header_store:
+  jmp NEXT
+  db 1, '!'
+cfa_store:
+  pop di
+  pop word [di]
+store_closing_jump:
+  jmp at_closing_jump
+
+main_loop_cell equ header_store + 1
+
+fused_header header_rpat
+  db 3, 'rp@'
+cfa_rpat:
+  push bp
+
+NEXT:
+  lodsw
+dispatch:
+  sahf
+  js docol
+  jmp ax
+
+; DOS keeps `int 20h` at address 0, the start of the PSP.
+exit_through_psp equ dispatch
 
 fused_header header_exit
   db 4, 'exit'
@@ -150,16 +161,15 @@ docol:
   xchg ax, sp
   xchg ax, bp
   xchg ax, si
+  jmp next_through_spat_header
 
-NEXT:
-  lodsw
-dispatch:
-  sahf
-  js docol
-  jmp ax
-
-; DOS keeps `int 20h` at address 0, the start of the PSP.
-exit_through_psp equ dispatch
+fused_header header_plus
+  db 1, '+'
+cfa_plus:
+  pop ax
+  pop di
+  add ax, di
+  jmp key_closing_jump
 
 fused_header header_nand
   db 4, 'nand'
@@ -168,68 +178,71 @@ cfa_nand:
   pop di
   and ax, di
   not ax
-  jmp pushax
+  jmp key_closing_jump
 
-header_plus:
-  dw header_rpat
-  db 1, '+'
-cfa_plus:
-  pop ax
-  pop di
-  add ax, di
-  jmp pushax
-
-fused_header header_spat
-  db 3, 'sp@'
-cfa_spat:
-  push sp ; 286+ pushes old SP
-  jmp rpat_closing_jump
-
-fused_header header_store
-  db 1, '!'
-cfa_store:
-  pop di
-  pop word [di]
-  jmp NEXT
-
-header_zhash:
-  dw header_key
-  db 2, '0#'
-cfa_zhash:
-  pop ax
-  neg ax
-  sbb ax, ax
-  jmp pushax
-
-header_emit:
-  dw header_sat
+fused_header header_emit
   db 4, 'emit'
 cfa_emit:
   pop ax
   int DOS_FAST_CONSOLE_OUTPUT
-  jmp NEXT
+  jmp store_closing_jump
 
-fused_header header_sat
-  db 2, 's@'
-cfa_sat:
-  push bx
-
-header_at:
-  jmp rpat_closing_jump
+fused_header header_at
   db 1, '@'
 cfa_at:
   pop di
-  push word [di]
-  jmp pushax_closing_jump
+  mov ax, [di]
 
-main_loop_cell equ header_at + 1
-
-fused_header header_rpat
-  db 3, 'rp@'
-cfa_rpat:
-  push bp
-rpat_closing_jump:
+pushax:
+  push ax
+at_closing_jump:
   jmp NEXT
+
+header_zhash:
+  dw header_exit
+  db 2, '0#'
+cfa_zhash:
+  pop ax
+  neg ax
+
+  ; SALC fills AL from carry so 0# can share CBW with key.
+  salc
+  jmp sign_extend
+
+parse_start:
+  xor cx, cx
+.skip:
+  mov dx, si
+  lodsb
+  dec ax
+  cmp al, ' '
+  jb .skip
+
+.scan_via_clc equ $ - 1
+  inc cx
+  lodsb
+  add al, -(' ' + 1)
+  jc .scan_via_clc
+
+parse_outer_via_stc equ $ - 1
+  dec si
+
+parse_with_carry_set:
+  xchg si, [bx + state.input_pointer]
+  jc parse_start
+  ret
+
+header_key:
+  dw header_nand
+  db 3, 'key'
+cfa_key:
+  mov ah, 8
+  int 0x21
+
+sign_extend:
+  cbw
+key_closing_jump:
+  jmp pushax
 
 %macro pin 2
   %if (%1) != (%2)
@@ -238,18 +251,22 @@ rpat_closing_jump:
 %endmacro
 
 pin main_loop - start, 0x0D
-pin rpat_closing_jump - (header_at + 2), main_loop - start
-pin header_exit - start, TEST_RM8_R8_OPCODE
-pin header_plus - start, TEST_AX_IMM16_OPCODE
-pin cfa_exit - start, MOV_R16_RM16_OPCODE
-pin exit_cfa_low_byte - cfa_semi, state_struct - start
-pin header_zhash - start, RET_OPCODE
-pin header_colon - start, header_at - header_exit - 1
-pin header_at - start, JMP_AX_MODRM
-pin header_emit - start, (pushax - header_spat - 1) & 0xFF
-pin header_semi - start, rpat_closing_jump - header_store - 1
-pin header_store - start, (NEXT - header_sat - 1) & 0xFF
-pin header_nand - start, (pushax_closing_jump - header_rpat - 1) & 0xFF
+pin NEXT - (header_store + 2), main_loop - start
+pin header_semi - start, XOR_AL_IMM8_OPCODE
+pin header_rpat - start, JZ_OPCODE
+pin cfa_exit - start, XCHG_RM16_R16_OPCODE
+pin exit_cfa_low_byte - state_struct, cfa_semi - start
+pin (parse_start.skip - parse_start.scan_via_clc - 1) & 0xFF, CLC_OPCODE
+pin (parse_start.scan_via_clc - parse_outer_via_stc - 1) & 0xFF, STC_OPCODE
+pin header_emit - start, TEST_AX_IMM16_OPCODE
+pin at_closing_jump - (cfa_spat - 1), 'p'
+pin header_store - start, at_closing_jump - header_colon - 1
+pin header_spat - start, at_closing_jump - header_rpat - 1
+pin header_key - start, JMP_AX_MODRM
+pin header_at - start, (next_through_spat_header - header_plus - 1) & 0xFF
+pin header_colon - start, key_closing_jump - header_nand - 1
+pin header_sat - start, key_closing_jump - header_emit - 1
+pin header_zhash - start, (store_closing_jump - header_at - 1) & 0xFF
 pin (cfa_exit - start) >> 8, (cfa_semi - start) >> 8
 pin start.latest - state_struct, state.latest
 pin start.here - state_struct, state.here
